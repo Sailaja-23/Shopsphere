@@ -1,0 +1,15 @@
+Project: ShopSphere
+Region: ap-southeast-2
+VPC: vpc-0b82916f4b37a16a9
+Security Group: shopsphere-sg
+Security Group ID: sg-0cb3148a7356412f0
+
+Inbound:
+TCP 22 - Current public IP /32
+TCP 80 - 0.0.0.0/0
+
+Outbound:
+Default outbound rule
+
+PostgreSQL 5432: Not publicly exposed
+FastAPI 8000: Not publicly exposed
