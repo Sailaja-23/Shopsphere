@@ -2,20 +2,20 @@ pipeline {
     agent any
 
     options {
-    timestamps()
-    timeout(time: 20, unit: 'MINUTES')
-    disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
     }
 
     environment {
         DATABASE_URL = 'sqlite://'
         PIP_DISABLE_PIP_VERSION_CHECK = '1'
         IMAGE_NAME = 'shopsphere'
-        IMAGE_TAG = '1.0'
+        REMOTE_HOST = '3.107.56.146'
+        REMOTE_DIR = '/home/ubuntu/Shopsphere'
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
@@ -36,9 +36,7 @@ pipeline {
             steps {
                 sh '''
                     . .venv/bin/activate
-
                     mkdir -p reports
-
                     pytest -v \
                       --junitxml=reports/junit.xml \
                       --cov=app \
@@ -52,90 +50,95 @@ pipeline {
         stage('Build Docker Image') {
             steps {
                 sh '''
-                    echo "Building ShopSphere Docker image"
-
                     docker build \
-                      -t ${IMAGE_NAME}:${IMAGE_TAG} \
                       -t ${IMAGE_NAME}:build-${BUILD_NUMBER} .
-
                     docker images ${IMAGE_NAME}
                 '''
             }
         }
 
-        stage('Deploy with Docker Compose') {
+        stage('Deploy to AWS EC2') {
             steps {
                 withCredentials([
-                    file(
-                        credentialsId: 'shopsphere-env',
-                        variable: 'ENV_FILE'
+                    file(credentialsId: 'shopsphere-env', variable: 'ENV_FILE'),
+                    sshUserPrivateKey(
+                        credentialsId: 'shopsphere-ec2-ssh',
+                        keyFileVariable: 'SSH_KEY',
+                        usernameVariable: 'SSH_USER'
                     )
                 ]) {
-                    sh '''
+                    sh '''#!/bin/bash
+                        set -euo pipefail
                         set +x
-                        set -e
-
-                        echo "Preparing secure environment file"
-
-                        cp "$ENV_FILE" .env.docker
-                        chmod 600 .env.docker
-
-                        trap 'rm -f .env.docker' EXIT
-
-                        echo "Selecting Jenkins build image"
 
                         export DEPLOY_IMAGE_TAG="build-${BUILD_NUMBER}"
+                        SSH_OPTS="-i $SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes"
 
-                        echo "Deploying shopsphere:${DEPLOY_IMAGE_TAG}"
+                        echo "Preparing remote deployment directory"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                          "mkdir -p $REMOTE_DIR"
 
-                        docker compose -p shopsphere config --quiet
+                        echo "Transferring environment file securely"
+                        scp $SSH_OPTS "$ENV_FILE" \
+                          "$SSH_USER@$REMOTE_HOST:$REMOTE_DIR/.env.docker.tmp"
 
-                        docker compose -p shopsphere up -d --no-build --force-recreate app
-                        echo "Checking deployment status"
+                        echo "Transferring Docker Compose configuration"
+                        scp $SSH_OPTS docker-compose.yml \
+                          "$SSH_USER@$REMOTE_HOST:$REMOTE_DIR/docker-compose.yml"
 
-                        docker compose -p shopsphere ps
-						echo "Verifying deployed Docker image"
+                        echo "Transferring Jenkins-built Docker image"
+                        docker save "${IMAGE_NAME}:${DEPLOY_IMAGE_TAG}" |
+                          gzip -1 |
+                          ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                            'gunzip | docker load'
 
-                        expected_image="shopsphere:${DEPLOY_IMAGE_TAG}"
-                        actual_image=$(docker inspect --format='{{.Config.Image}}' shopsphere-api)
+                        echo "Configuring remote deployment"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                          "cd $REMOTE_DIR && \
+                           mv .env.docker.tmp .env.docker && \
+                           chmod 600 .env.docker && \
+                           export DEPLOY_IMAGE_TAG=$DEPLOY_IMAGE_TAG && \
+                           docker compose -p shopsphere config --quiet"
 
-                        echo "Expected image: $expected_image"
-                        echo "Actual image:   $actual_image"
-						if [ "$actual_image" != "$expected_image" ]; then
-                            echo "ERROR: Deployed image does not match Jenkins build"
-                            exit 1
-                        fi
-                        echo "Verifying PostgreSQL health"
-                        db_status=$(docker inspect --format='{{.State.Health.Status}}' shopsphere-db)
-                        echo "PostgreSQL status: $db_status"
-                        if [ "$db_status" != "healthy" ]; then
-                            echo "ERROR: PostgreSQL is not healthy"
-                            exit 1
-                        fi
-                        
+                        echo "Starting PostgreSQL"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                          "cd $REMOTE_DIR && \
+                           export DEPLOY_IMAGE_TAG=$DEPLOY_IMAGE_TAG && \
+                           docker compose -p shopsphere up -d db"
 
-                        echo "Waiting for API health"
-
-                        attempt=1
-
-                        while [ "$attempt" -le 30 ]; do
-                            if curl -fsS http://127.0.0.1:8000/docs -o /dev/null; then
-                               echo "ShopSphere API is responding successfully"
-                               break
+                        echo "Waiting for PostgreSQL health"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" 'for i in $(seq 1 30); do
+                            status=$(docker inspect --format="{{.State.Health.Status}}" shopsphere-db 2>/dev/null || true)
+                            if [ "$status" = "healthy" ]; then
+                                echo "PostgreSQL is healthy"
+                                exit 0
                             fi
-
-                            echo "API not ready yet. Attempt $attempt/30"
-                            attempt=$((attempt + 1))
                             sleep 5
                         done
+                        echo "PostgreSQL did not become healthy"
+                        docker logs --tail 80 shopsphere-db
+                        exit 1'
 
-                        if [ "$attempt" -gt 30 ]; then
-                            echo "ShopSphere API failed to become ready"
-                            docker compose -p shopsphere logs --tail=80 app
-                            exit 1
-                        fi
+                        echo "Deploying FastAPI application"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                          "cd $REMOTE_DIR && \
+                           export DEPLOY_IMAGE_TAG=$DEPLOY_IMAGE_TAG && \
+                           docker compose -p shopsphere up -d --no-build --force-recreate app"
 
-                        echo "ShopSphere deployment successful"
+                        echo "Verifying application through Nginx"
+                        ssh $SSH_OPTS "$SSH_USER@$REMOTE_HOST" \
+                          "cd $REMOTE_DIR && \
+                           for i in \$(seq 1 30); do
+                               if curl -fsS http://127.0.0.1/health; then
+                                   echo
+                                   echo 'ShopSphere deployment successful'
+                                   docker compose -p shopsphere ps
+                                   exit 0
+                               fi
+                               sleep 5
+                           done
+                           docker compose -p shopsphere logs --tail=80 app
+                           exit 1"
                     '''
                 }
             }
@@ -144,17 +147,9 @@ pipeline {
 
     post {
         always {
-            junit(
-                testResults: 'reports/junit.xml',
-                allowEmptyResults: true
-            )
-
-            archiveArtifacts(
-                artifacts: 'reports/**',
-                allowEmptyArchive: true
-            )
-
-            echo 'ShopSphere pipeline execution completed.'
+            junit testResults: 'reports/junit.xml', allowEmptyResults: true
+            archiveArtifacts artifacts: 'reports/**', allowEmptyArchive: true
+            echo 'ShopSphere CI/CD pipeline execution completed.'
         }
 
         success {
@@ -163,12 +158,6 @@ pipeline {
 
         failure {
             echo 'ShopSphere CI/CD pipeline failed.'
-
-            sh '''
-                echo "Collecting deployment diagnostics..."
-                docker compose -p shopsphere ps || true
-                docker compose -p shopsphere logs --tail=50 app || true
-            '''
         }
     }
 }
