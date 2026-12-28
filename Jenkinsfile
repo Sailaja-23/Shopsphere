@@ -3,10 +3,10 @@ pipeline {
     agent any
 
     options {
+        skipDefaultCheckout(true)
         timestamps()
         timeout(time: 30, unit: 'MINUTES')
         disableConcurrentBuilds()
-        skipDefaultCheckout(true)
     }
 
     environment {
@@ -45,7 +45,6 @@ pipeline {
                     set -eu
 
                     . .venv/bin/activate
-
                     mkdir -p reports
 
                     pytest -v \
@@ -64,9 +63,9 @@ pipeline {
                     set -eu
 
                     docker build \
-                        -t ${IMAGE_NAME}:build-${BUILD_NUMBER} .
+                        -t "${IMAGE_NAME}:build-${BUILD_NUMBER}" .
 
-                    docker images ${IMAGE_NAME}
+                    docker images "${IMAGE_NAME}"
                 '''
             }
         }
@@ -85,24 +84,30 @@ pipeline {
                     )
                 ]) {
                     sh '''
-                        set -eu
+                        #!/usr/bin/env bash
+                        set -Eeuo pipefail
+
                         set +x
 
-                        SSH_OPTIONS="-i $SSH_KEY \
-                            -o IdentitiesOnly=yes \
-                            -o BatchMode=yes \
-                            -o StrictHostKeyChecking=yes"
+                        IMAGE_TAG="build-${BUILD_NUMBER}"
+
+                        ssh_ec2() {
+                            ssh -i "$SSH_KEY" \
+                                -o IdentitiesOnly=yes \
+                                -o BatchMode=yes \
+                                -o StrictHostKeyChecking=yes \
+                                "$SSH_USER@$REMOTE_HOST" "$@"
+                        }
 
                         echo "Preparing remote deployment directory"
 
-                        ssh $SSH_OPTIONS \
-                            "$SSH_USER@$REMOTE_HOST" \
-                            "mkdir -p $REMOTE_DIR"
+                        ssh_ec2 "mkdir -p '$REMOTE_DIR' && chmod 750 '$REMOTE_DIR'"
 
                         echo "Transferring environment file securely"
 
                         scp -i "$SSH_KEY" \
                             -o IdentitiesOnly=yes \
+                            -o BatchMode=yes \
                             -o StrictHostKeyChecking=yes \
                             "$ENV_FILE" \
                             "$SSH_USER@$REMOTE_HOST:$REMOTE_DIR/.env.docker.tmp"
@@ -111,37 +116,37 @@ pipeline {
 
                         scp -i "$SSH_KEY" \
                             -o IdentitiesOnly=yes \
+                            -o BatchMode=yes \
                             -o StrictHostKeyChecking=yes \
                             docker-compose.yml \
                             "$SSH_USER@$REMOTE_HOST:$REMOTE_DIR/docker-compose.yml"
 
                         echo "Transferring Jenkins-built Docker image"
 
-                        docker save ${IMAGE_NAME}:build-${BUILD_NUMBER} | \
-                            gzip | \
-                            ssh $SSH_OPTIONS \
-                            "$SSH_USER@$REMOTE_HOST" \
-                            "gunzip | docker load"
+                        docker save "${IMAGE_NAME}:${IMAGE_TAG}" |
+                            gzip -1 |
+                            ssh -i "$SSH_KEY" \
+                                -o IdentitiesOnly=yes \
+                                -o BatchMode=yes \
+                                -o StrictHostKeyChecking=yes \
+                                "$SSH_USER@$REMOTE_HOST" \
+                                'gunzip | docker load'
 
-                        echo "Configuring remote deployment"
+                        echo "Starting remote deployment"
 
-                        ssh $SSH_OPTIONS \
-                            "$SSH_USER@$REMOTE_HOST" \
-                            "mv $REMOTE_DIR/.env.docker.tmp $REMOTE_DIR/.env.docker && chmod 600 $REMOTE_DIR/.env.docker"
+                        ssh_ec2 "bash -s -- '$IMAGE_TAG'" <<'REMOTE_SCRIPT'
+                        set -Eeuo pipefail
 
-                        echo "Starting PostgreSQL and deploying application"
-
-                        ssh $SSH_OPTIONS \
-                            "$SSH_USER@$REMOTE_HOST" \
-                            "DEPLOY_IMAGE_TAG=build-${BUILD_NUMBER} bash -s" <<'REMOTE_SCRIPT'
-
-                        set -eu
+                        IMAGE_TAG="$1"
 
                         cd /home/ubuntu/Shopsphere
 
-                        export DEPLOY_IMAGE_TAG
+                        echo "Configuring deployment files"
 
+                        mv .env.docker.tmp .env.docker
                         chmod 600 .env.docker
+
+                        export DEPLOY_IMAGE_TAG="$IMAGE_TAG"
 
                         echo "Validating Docker Compose configuration"
 
@@ -153,67 +158,86 @@ pipeline {
 
                         echo "Waiting for PostgreSQL health"
 
-                        DB_HEALTHY=false
+                        DB_READY=false
 
-                        for i in $(seq 1 30); do
-
+                        for attempt in $(seq 1 30); do
                             DB_STATUS=$(docker inspect \
                                 --format '{{.State.Health.Status}}' \
                                 shopsphere-db 2>/dev/null || true)
 
                             if [ "$DB_STATUS" = "healthy" ]; then
-                                DB_HEALTHY=true
+                                DB_READY=true
+                                echo "PostgreSQL is healthy"
                                 break
                             fi
 
+                            echo "PostgreSQL status: ${DB_STATUS:-starting}"
                             sleep 2
                         done
 
-                        if [ "$DB_HEALTHY" != "true" ]; then
+                        if [ "$DB_READY" != "true" ]; then
                             echo "PostgreSQL failed to become healthy"
-                            docker compose -p shopsphere logs --tail=80 db
+                            docker compose -p shopsphere logs --tail=100 db
                             exit 1
                         fi
-
-                        echo "PostgreSQL is healthy"
 
                         echo "Deploying FastAPI application"
 
                         docker compose -p shopsphere up \
                             -d \
                             --no-build \
-                            --no-deps \
                             --force-recreate \
                             app
 
-                        echo "Verifying application through Nginx"
+                        echo "Waiting for application container health"
 
-                        APP_HEALTHY=false
+                        APP_READY=false
 
-                        for i in $(seq 1 30); do
+                        for attempt in $(seq 1 30); do
+                            APP_STATUS=$(docker inspect \
+                                --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+                                shopsphere-api 2>/dev/null || true)
 
-                            if curl -fsS --max-time 5 \
-                                http://127.0.0.1/health; then
-
-                                echo
-                                echo "ShopSphere health check passed"
-
-                                APP_HEALTHY=true
+                            if [ "$APP_STATUS" = "healthy" ]; then
+                                APP_READY=true
+                                echo "FastAPI container is healthy"
                                 break
                             fi
 
+                            echo "Application status: ${APP_STATUS:-starting}"
                             sleep 2
                         done
 
-                        if [ "$APP_HEALTHY" != "true" ]; then
+                        if [ "$APP_READY" != "true" ]; then
+                            echo "FastAPI container failed health check"
+                            docker compose -p shopsphere logs --tail=100 app
+                            exit 1
+                        fi
 
-                            echo "ShopSphere health check failed"
+                        echo "Verifying application through Nginx"
 
-                            docker compose -p shopsphere ps
+                        HEALTHY=false
 
-                            docker compose -p shopsphere logs \
-                                --tail=80 app
+                        for attempt in $(seq 1 30); do
+                            if RESPONSE=$(curl -fsS \
+                                --max-time 5 \
+                                http://127.0.0.1/health 2>/dev/null); then
 
+                                echo "$RESPONSE"
+
+                                if echo "$RESPONSE" | grep -q '"status":"healthy"'; then
+                                    HEALTHY=true
+                                    break
+                                fi
+                            fi
+
+                            echo "Health check attempt $attempt failed; retrying..."
+                            sleep 2
+                        done
+
+                        if [ "$HEALTHY" != "true" ]; then
+                            echo "Application health check failed"
+                            docker compose -p shopsphere logs --tail=100 app
                             exit 1
                         fi
 
@@ -222,8 +246,7 @@ pipeline {
                         docker compose -p shopsphere ps
 
                         echo "ShopSphere deployment successful"
-
-                        REMOTE_SCRIPT
+REMOTE_SCRIPT
                     '''
                 }
             }
@@ -241,16 +264,16 @@ pipeline {
                 artifacts: 'reports/**',
                 allowEmptyArchive: true
             )
-
-            echo 'ShopSphere CI/CD pipeline execution completed.'
         }
 
         success {
             echo 'ShopSphere CI/CD pipeline completed successfully.'
+            echo 'Application: http://3.107.56.146/'
+            echo 'Health check: http://3.107.56.146/health'
         }
 
         failure {
-            echo 'ShopSphere CI/CD pipeline failed.'
+            echo 'ShopSphere CI/CD pipeline failed. Check the failed stage above.'
         }
     }
 }
