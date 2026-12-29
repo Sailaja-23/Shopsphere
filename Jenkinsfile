@@ -14,7 +14,7 @@ pipeline {
         PIP_DISABLE_PIP_VERSION_CHECK = '1'
 
         IMAGE_NAME = 'shopsphere'
-        REMOTE_HOST = '3.107.56.146'
+        REMOTE_HOST = '3.27.125.120'
         REMOTE_DIR = '/home/ubuntu/Shopsphere'
     }
 
