@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shopsphere-nginx-ingress
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: shopsphere.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shopsphere-nginx-service
+                port:
+                  number: 80
